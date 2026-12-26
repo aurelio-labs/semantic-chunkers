@@ -39,26 +39,7 @@ class ConsecutiveChunker(BaseChunker):
         num_splits = len(splits)
         for i in tqdm(range(0, num_splits, batch_size)):
             split_embeds.extend(self.encoder(splits[i : i + batch_size]))
-        norm_embeds = split_embeds / np.linalg.norm(split_embeds, axis=1, keepdims=True)
-        sim_matrix = np.matmul(norm_embeds, norm_embeds.T)
-        chunks = []
-        curr_split_start_idx = 0
-
-        for idx in tqdm(range(1, norm_embeds.shape[0])):
-            curr_sim_score = sim_matrix[idx - 1][idx]
-            if idx < len(sim_matrix) and curr_sim_score < self.score_threshold:
-                chunks.append(
-                    Chunk(
-                        splits=splits[curr_split_start_idx:idx],
-                        is_triggered=True,
-                        triggered_score=curr_sim_score,
-                    )
-                )
-                curr_split_start_idx = idx
-        # append final chunk
-        chunks.append(Chunk(splits=splits[curr_split_start_idx:]))
-        self.chunks = chunks
-        return chunks
+        return self._chunk_embeddings(splits, split_embeds)
 
     async def _async_chunk(
         self, splits: List[Any], batch_size: int = 64
@@ -75,14 +56,23 @@ class ConsecutiveChunker(BaseChunker):
             split_embeds.extend(
                 await acall_encoder(self.encoder, splits[i : i + batch_size])
             )
-        norm_embeds = split_embeds / np.linalg.norm(split_embeds, axis=1, keepdims=True)
-        sim_matrix = np.matmul(norm_embeds, norm_embeds.T)
+        return self._chunk_embeddings(splits, split_embeds)
+
+    def _chunk_embeddings(
+        self, splits: List[Any], split_embeds: List[Any]
+    ) -> List[Chunk]:
+        embeddings = np.asarray(split_embeds)
+        # Release the temporary batch rows before allocating the normalized array.
+        split_embeds.clear()
+        norm_embeds = embeddings / np.linalg.norm(embeddings, axis=1, keepdims=True)
+        # Only adjacent rows can trigger a cut. Compute their dot products
+        # directly instead of materializing the full pairwise similarity matrix.
+        similarities = np.einsum("ij,ij->i", norm_embeds[:-1], norm_embeds[1:])
         chunks = []
         curr_split_start_idx = 0
 
-        for idx in tqdm(range(1, norm_embeds.shape[0])):
-            curr_sim_score = sim_matrix[idx - 1][idx]
-            if idx < len(sim_matrix) and curr_sim_score < self.score_threshold:
+        for idx, curr_sim_score in enumerate(tqdm(similarities), start=1):
+            if curr_sim_score < self.score_threshold:
                 chunks.append(
                     Chunk(
                         splits=splits[curr_split_start_idx:idx],
