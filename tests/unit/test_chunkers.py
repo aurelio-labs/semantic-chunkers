@@ -7,6 +7,7 @@ import pytest
 from semantic_chunkers import (
     BaseChunker,
     BaseSplitter,
+    CallableEncoder,
     ConsecutiveChunker,
     CumulativeChunker,
     DenseEncoder,
@@ -82,6 +83,33 @@ async def test_async_consecutive_sim_splitter():
     assert splits[2][0].splits == ["doc3 about something"], (
         "Second split does not match expected documents"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_consecutive_compares_only_neighbors_across_batches(
+    monkeypatch, use_async
+):
+    splits = list(range(500))
+    vectors = np.tile([3.0, 4.0], (len(splits), 1))
+    # At the batch boundary cosine drops to -0.6, then equals the threshold
+    # exactly (0), so only the first pair should trigger a cut.
+    vectors[64] = [-1, 0]
+    vectors[65:] = [0, 1]
+    chunker = ConsecutiveChunker(
+        encoder=CallableEncoder(lambda batch: vectors[batch]), score_threshold=0
+    )
+    monkeypatch.setattr(
+        np, "matmul", Mock(side_effect=AssertionError("unexpected all-pairs matrix"))
+    )
+
+    docs = [splits, [0]]
+    chunks, single = await chunker.acall(docs) if use_async else chunker(docs)
+    assert [chunk.splits for chunk in chunks] == [splits[:64], splits[64:]]
+    assert chunks[0].is_triggered
+    assert chunks[0].triggered_score == pytest.approx(-0.6)
+    assert not chunks[1].is_triggered
+    assert [chunk.splits for chunk in single] == [[0]]
 
 
 def test_cumulative_sim_splitter():
